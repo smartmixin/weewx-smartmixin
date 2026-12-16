@@ -1,0 +1,19 @@
+{
+  "auth": {
+    "header": "Authorization",
+    "value": "Bearer {key}"
+  },
+  "extension": null,
+  "insecure_http": false,
+  "max_records_per_request": 500,
+  "method": "POST",
+  "path": "/api/push/v1/weewx",
+  "state_url": "https://ingest.smartmixin.io/api/push/v1/weewx/state",
+  "transports": [
+    {
+      "port": 443,
+      "scheme": "https"
+    }
+  ],
+  "url": "https://ingest.smartmixin.io/api/push/v1/weewx"
+}

@@ -1,0 +1,5 @@
+# WeeWX itself is installed separately, without its dependencies:
+#   pip install "weewx==5.4.0" --no-deps
+# The modules the extension and the tests import need only configobj.
+configobj
+pytest

@@ -1,0 +1,21 @@
+# Tool configuration only. weewx-smartmixin is a WeeWX extension, installed with
+# `weectl extension install`, not a pip package: there is no [project] table on purpose.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+# The extension runs wherever WeeWX runs, down to Python 3.7.
+target-version = "py37"
+line-length = 100
+extend-exclude = [".venv-*", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "BLE", "RUF100"]
+# %-formatting, as in WeeWX and the logging module.
+ignore = ["UP031"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["user", "helpers"]
+known-third-party = ["weewx", "weeutil", "weecfg", "weedb", "configobj"]

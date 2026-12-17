@@ -102,6 +102,7 @@ def test_state_round_trip(serve):
     rec = serve()
     state = {
         "newest": 1765880100,
+        "oldest": 1734344100,
         "protocol": "weewx",
         "server_time": 1765880412,
         "max_records_per_request": 500,

@@ -278,7 +278,7 @@ def test_startup_newest_null_posts_nothing_old(
     db = archive(series)
     fake_server.newest = None
     fake_clock.t = series[-1]["dateTime"] + 60
-    thread = thread_factory(db=db)
+    thread = thread_factory(db=db, backfill_days=None)  # backfill = false
     thread.handle([])
     assert fake_server.posts == []
     assert thread.mode == sm.LIVE
@@ -296,7 +296,7 @@ def test_startup_newest_older_than_seven_days(
     db = archive(series)
     fake_server.newest = series[0]["dateTime"]
     fake_clock.t = now
-    thread = thread_factory(db=db)
+    thread = thread_factory(db=db, backfill_days=None)  # backfill = false: 7 days
     thread.handle([])
     floor = now - sm.RESUME_MAX_DAYS * DAY
     expected = [r["dateTime"] for r in series if r["dateTime"] > floor]

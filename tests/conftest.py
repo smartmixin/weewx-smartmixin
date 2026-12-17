@@ -164,8 +164,11 @@ def thread_factory(fake_server, fake_clock, make_client):
         reader=None,
         startup=True,
         client=None,
+        backfill_days=None,
     ):
         q = queue.Queue()
+        # backfill_days=None: no history (EXT-1 behaviour); the service passes the setting.
+        extra = {} if backfill_days is None else {"backfill_days": backfill_days}
         if reader is None and db is not None:
             reader = sm.ArchiveReader(db.manager_dict)
         thread = sm.SmartMixinThread(
@@ -179,6 +182,7 @@ def thread_factory(fake_server, fake_clock, make_client):
             reader=reader,
             now=fake_clock.now,
             sleep=fake_clock.sleep,
+            **extra,
         )
         if startup:
             thread.startup()

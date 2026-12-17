@@ -3,7 +3,7 @@
 A [WeeWX](https://weewx.com) extension that uploads your station's archive records to a
 [SmartMixin](https://smartmixin.io) push station.
 
-Status: beta (0.x). License: GPL-3.0-only (see `LICENSE`).
+Status: beta (0.2). License: GPL-3.0-only (see `LICENSE`).
 
 ## What it does
 
@@ -11,8 +11,10 @@ Status: beta (0.x). License: GPL-3.0-only (see `LICENSE`).
 - Sends the values exactly as they are in your archive, in your archive's unit system
   (`usUnits` 1, 16 or 17). SmartMixin does the unit conversion. Nothing is rounded or
   recomputed on your computer.
+- Sends your station's history the first time it starts: up to 365 days of archive records
+  from your WeeWX database (`backfill_days`). See [History](#history-backfill).
 - Does not lose records when SmartMixin cannot be reached: the extension waits, then re-reads
-  the missed records from your WeeWX database and sends them, oldest first, up to 7 days back.
+  the missed records from your WeeWX database and sends them, oldest first.
   See [When uploads fail](#when-uploads-fail).
 
 ## Requirements
@@ -59,8 +61,9 @@ no access to your SmartMixin account.
 4. Restart WeeWX, for example `sudo systemctl restart weewx`.
 
 The log then shows a line like
-`SmartMixin: version 0.1.0; uploading archive records to https://ingest.smartmixin.io/api/push/v1/weewx with key abcd...`.
-Records are sent at each archive interval.
+`SmartMixin: version 0.2.0; uploading archive records to https://ingest.smartmixin.io/api/push/v1/weewx with key abcd...; excluded fields: none; history: up to 365 days`.
+The history is sent first (see [History](#history-backfill)), then records are sent at each
+archive interval.
 
 Do not pass the key on the `weectl` command line: it would end up in your shell history.
 
@@ -77,7 +80,9 @@ All options go in `[StdRESTful]` `[[SmartMixin]]` of `weewx.conf`.
 | `log_success` | as WeeWX's `log_success` | Log each upload. |
 | `log_failure` | as WeeWX's `log_failure` | Log temporary failures (network, server busy). Errors that need you to act are always logged. |
 | `data_binding` | `[StdArchive]` `data_binding`, else `wx_binding` | The database to read missed records from. |
-| `skip_upload` | `false` | Dry run: log what would be sent, make no network request at all. |
+| `backfill` | `true` | Send the history of your archive (see [History](#history-backfill)). `false` sends no history: only records archived from now on, and a catch-up of at most 7 days after an outage. |
+| `backfill_days` | `365` | How far back the history goes, in days, from 1 to 3650. Any other value stops the extension with an error in the log, even with `backfill = false`. |
+| `skip_upload` | `false` | Dry run: log what would be sent, make no network request at all. The history is not simulated. |
 | `server_url` | `https://ingest.smartmixin.io/api/push/v1/weewx` | Only for testing. Must be `https://` (plain `http://` is accepted for `localhost` only). |
 
 Example, for a station whose lightning distance readings are not reliable:
@@ -93,7 +98,34 @@ WeeWX's own uploader options `max_tries`, `retry_wait`, `post_interval`, `stale`
 `max_backlog` do not apply: this extension does not give up on a record after a number of
 tries. It keeps trying until SmartMixin accepts the record or refuses it.
 
-The next version will add `backfill` and `backfill_days`, to send older history.
+## History (backfill)
+
+With `backfill = true` (the default), the extension also sends the records already in your
+WeeWX database, up to `backfill_days` back (365 by default).
+
+- **First start.** When SmartMixin has no record from your station yet, the extension sends
+  the history first, oldest first, in batches of up to 500 records, at least 2 seconds
+  apart, then starts sending new records. A year of 5-minute records takes roughly 10
+  minutes; with a 1-minute archive interval, roughly an hour. The log says when it starts:
+  `sending history from <date> to <date> (oldest first, up to N records, about M minutes)`.
+- **Meanwhile, in the app.** The station's latest reading is the newest record sent so far,
+  so for those minutes it can show old values, until the history reaches the present. Older
+  days get their daily summaries when SmartMixin processes the data overnight.
+- **Upgrading from 0.1, or a larger `backfill_days`.** Records older than the oldest one
+  SmartMixin has are sent once, newest first, after any missed recent records. New records
+  keep going out at least every 5 minutes while this runs.
+- **Restarts are safe.** Stopping WeeWX in the middle of the history loses nothing: the
+  extension asks SmartMixin how far it got and continues from there. At most the batch that
+  was being sent goes out again, and SmartMixin ignores the records it already has. Raising
+  `backfill_days` later sends the extra days.
+- **What is not sent.** Gaps inside a period SmartMixin already has are not refilled. Records
+  dated before 1 January 2000 are refused by SmartMixin. A batch SmartMixin refuses is not
+  sent again (only the very oldest batch of an upgrade's history is tried once more at the
+  next restart).
+- **Extra fields.** Fields SmartMixin does not use, such as `altimeter`, `cloudbase`,
+  `maxSolarRad` or `windrun`, are kept for about a week only. For older history, only the
+  values SmartMixin uses are kept.
+- `exclude_fields` applies to the history too.
 
 ## When uploads fail
 
@@ -106,10 +138,9 @@ sees it, so an outage does not lose records, within the limits below.
   database, and sends it oldest first, in batches of up to 500 records a few seconds apart.
   Then it goes back to sending each new record.
 - The same happens when WeeWX starts, so a restart during an outage loses nothing either.
-  One exception: until SmartMixin has received a first record from your station, the
-  catch-up only covers records archived since WeeWX last started.
-- It catches up at most **7 days** back. Records older than that, and history from before
-  you installed the extension, are not sent by this version.
+- It catches up at most `backfill_days` back (**365 days** by default). With
+  `backfill = false`, it catches up at most **7 days** back, and until SmartMixin has received
+  a first record from your station, only the records archived since WeeWX last started.
 - It also sends records dated up to 1 hour ahead of your computer's clock, for station
   consoles whose clock runs a little fast. SmartMixin refuses records more than 1 hour in
   the future (`future_timestamp`): keep the station and computer clocks right.
@@ -132,6 +163,7 @@ characters do.
 | `invalid_payload` | SmartMixin could not use the records sent. They are skipped. | If it repeats, run with `debug = 3` (it logs what is sent) and contact SmartMixin with the log. |
 | `future_timestamp` | Records dated in the future (more than an hour ahead). | Fix the computer's clock: is NTP running? |
 | `too_many_records` | A request was too large. The extension splits it and continues. | Nothing. |
+| `method_not_allowed` | The server does not take uploads at this address (HTTP 405). The extension checks again every hour. | Remove `server_url` from `weewx.conf`, or fix it. |
 
 Other messages:
 
@@ -140,6 +172,12 @@ Other messages:
 - `this computer's clock is N seconds ahead of SmartMixin's`: check NTP.
 - `the server did not keep everything: ...`: some values were refused (for example out of
   range). The field names are WeeWX's. Shown at most once an hour.
+- `sending history from ... to ...`: the history starts (see [History](#history-backfill)).
+  With `log_success`, `history: N records sent so far, down to ...` follows every 20
+  batches, and `history sent: ...` or `caught up ...` when it is done.
+- `the server does not report its oldest record; history before ... is not sent`: the
+  SmartMixin server is older than this extension. Records older than what SmartMixin has are
+  not sent; everything else works.
 
 ## Privacy
 

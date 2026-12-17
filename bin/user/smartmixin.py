@@ -14,12 +14,20 @@ any RESTful service sees it), so after a pause the thread asks ``/state`` where 
 stands and re-reads the missed records from the archive, oldest first, in batches. One cursor
 ("everything up to here has been handled") only ever moves forward.
 
+History (backfill): at first start, when SmartMixin has nothing from the station, the archive of
+the last `backfill_days` is sent oldest first before going live, like a catch-up. Archive records
+older than what SmartMixin already has (an upgrade from 0.1, a larger `backfill_days`, a restored
+archive) are sent newest first, below the server's `oldest`, so that `oldest` stays a contiguous
+frontier and a restart continues where the last one stopped, without any local state.
+
 Configuration, in weewx.conf::
 
     [StdRESTful]
         [[SmartMixin]]
             key = <the upload key shown in the SmartMixin app>
             # exclude_fields = lightning_distance
+            # backfill_days = 365
+            # backfill = false
 
 The key never appears in a log message: only its first four characters do.
 """
@@ -51,7 +59,7 @@ from weeutil.weeutil import timestamp_to_string, to_bool
 
 log = logging.getLogger(__name__)
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 DEFAULT_SERVER_URL = "https://ingest.smartmixin.io/api/push/v1/weewx"
 
@@ -88,6 +96,17 @@ FAILING_ERROR_AFTER_S = 24 * 3600
 ISSUES_LOG_EVERY_S = 3600
 RESUME_MAX_DAYS = 7
 
+# History (backfill).
+BACKFILL_DAYS_DEFAULT = 365
+BACKFILL_DAYS_MIN = 1
+BACKFILL_DAYS_MAX = 3650
+# 2000-01-01 00:00:00 UTC: the server refuses older records.
+HISTORY_MIN_TS = 946684800
+# While older history is sent, new archive records are posted at least this often.
+TOPUP_EVERY_S = 300
+# A progress line every this many history batches (with log_success).
+HISTORY_PROGRESS_EVERY = 20
+
 TIMEOUT_DEFAULT_S = 15
 TIMEOUT_MIN_S = 5
 TIMEOUT_MAX_S = 120
@@ -123,6 +142,7 @@ KNOWN_CODES = (
     "invalid_payload",
     "future_timestamp",
     "too_many_records",
+    "method_not_allowed",
 )
 
 _KEY_RE = re.compile("[%s]{%d}" % (KEY_ALPHABET, KEY_LENGTH))
@@ -361,7 +381,7 @@ def classify(status, code, retry_after=None, now=None):
 
 
 def user_agent():
-    """weewx-smartmixin/0.1.0 weewx/5.4.0 python/3.11.2"""
+    """weewx-smartmixin/0.2.0 weewx/5.4.0 python/3.11.2"""
     weewx_version = re.sub(r"[^0-9A-Za-z.+_-]", "", str(getattr(weewx, "__version__", "")))
     python_version = "%d.%d.%d" % tuple(sys.version_info[:3])
     ua = "weewx-smartmixin/%s weewx/%s python/%s" % (
@@ -395,6 +415,13 @@ def _duration(seconds):
 
 def _plural(n, word):
     return "%d %s%s" % (n, word, "" if n == 1 else "s")
+
+
+def _estimate(records, limit):
+    """Rough time to send `records`: one request per batch, CATCHUP_PAUSE_S apart, plus about
+    a second of server time each."""
+    requests = -(-records // max(1, limit))
+    return _duration(requests * (CATCHUP_PAUSE_S + 1))
 
 
 def _count(mapping, name):
@@ -566,6 +593,36 @@ class ArchiveReader:
             records.append(record)
         return records
 
+    def read_before(self, after_ts, before_ts, limit):
+        """The `limit` newest records with after_ts < dateTime < before_ts, returned oldest
+        first. Fetched before returning, like read_after."""
+        with weewx.manager.open_manager(self.manager_dict) as dbmanager:
+            sql = (
+                "SELECT * FROM %s WHERE dateTime > ? AND dateTime < ? "
+                "ORDER BY dateTime DESC LIMIT ?" % dbmanager.table_name
+            )
+            rows = list(dbmanager.genSql(sql, (int(after_ts), int(before_ts), int(limit))))
+            keys = list(dbmanager.sqlkeys)
+        rows.reverse()
+        records = []
+        last = None
+        for row in rows:
+            record = dict(zip(keys, row))
+            if last is not None and record["dateTime"] <= last:
+                continue
+            last = record["dateTime"]
+            records.append(record)
+        return records
+
+    def count(self, after_ts, before_ts):
+        """Number of records with after_ts < dateTime < before_ts."""
+        with weewx.manager.open_manager(self.manager_dict) as dbmanager:
+            sql = "SELECT COUNT(*) FROM %s WHERE dateTime > ? AND dateTime < ?" % (
+                dbmanager.table_name
+            )
+            rows = list(dbmanager.genSql(sql, (int(after_ts), int(before_ts))))
+        return int(rows[0][0] or 0) if rows else 0
+
 
 # ==============================================================================================
 #    Posting thread
@@ -589,7 +646,10 @@ class SmartMixinThread(weewx.restx.RESTThread):
         reader=None,
         now=None,
         sleep=None,
+        backfill_days=None,
     ):
+        """backfill_days: how far back history goes (days), or None for no history at all
+        (backfill = false)."""
         super().__init__(
             q,
             protocol_name="SmartMixin",
@@ -600,6 +660,7 @@ class SmartMixinThread(weewx.restx.RESTThread):
             skip_upload=skip_upload,
         )
         self.client = client
+        self.backfill_days = backfill_days
         self.exclude = frozenset(exclude)
         if reader is None and manager_dict is not None:
             reader = ArchiveReader(manager_dict)
@@ -625,6 +686,18 @@ class SmartMixinThread(weewx.restx.RESTThread):
         self._split_warned = False
         self._issues_logged = {}
         self._stats = {"records": 0, "stored": 0, "duplicates": 0}
+        self._hstats = {"records": 0, "stored": 0, "duplicates": 0}
+        # Everything at or after this time is handled by the history (sent, or refused for
+        # good). Only moves down, like the cursor only moves up: a batch the server refused is
+        # below the server's `oldest` but is not sent again by this process.
+        self.history_hi = None
+        self._history_top = None
+        self._history_logged = False
+        # A first start (case A) whose catch-up has not completed yet: it stays case A while
+        # SmartMixin has nothing from the station, even if a request failed in between.
+        self._case_a_pending = False
+        self._oldest_missing_logged = False
+        self._last_post_at = None
 
     # -- lifecycle ---------------------------------------------------------------------------
 
@@ -647,6 +720,8 @@ class SmartMixinThread(weewx.restx.RESTThread):
     def startup(self):
         """Read the archive columns; resume from /state at the first wake-up."""
         self.mode = LIVE if self.skip_upload else SYNC
+        if self.skip_upload and self.backfill_days is not None:
+            log.info("SmartMixin: skip_upload is on: the history (backfill) is not simulated")
         self._load_columns()
         if self.columns is not None and self.exclude:
             unknown = sorted(self.exclude - self.columns)
@@ -750,11 +825,97 @@ class SmartMixinThread(weewx.restx.RESTThread):
             raise
 
     def sync(self):
-        """Resume from /state: post what the server is missing from the archive, oldest first,
-        then go live."""
+        """Resume from /state: post what the server is missing from the archive, oldest first
+        (case A, a first start with backfill, is the same catch-up from the backfill floor),
+        then the history below the server's oldest record, newest first (case B), then go
+        live."""
         if self.skip_upload:
             self.mode = LIVE
             return
+        state = self._read_state()
+        now = self._now()
+        newest, oldest = state["newest"], state["oldest"]
+        backfill = self.backfill_days is not None
+        window = self.backfill_days if backfill else RESUME_MAX_DAYS
+        floor = max(int(now) - window * 86400, HISTORY_MIN_TS)
+
+        known = [t for t in (self.cursor, newest) if t is not None]
+        case_a = backfill and newest is None and (not known or self._case_a_pending)
+        if case_a:
+            self._case_a_pending = True
+            # Everything above the floor goes through the forward catch-up: a batch refused
+            # there is below the server's oldest later, and must not come back as history.
+            self._history_done(floor + 1)
+            known.append(floor)
+        elif not known and self.unsent_after is not None:
+            known = [self.unsent_after]
+        self.unsent_after = None
+        if not known:
+            self._go_live()
+            self._log_no_record_yet()
+            return
+        start = max(known)
+        if start < floor:
+            log.info(
+                "SmartMixin: the last record SmartMixin has is from %s, more than %d days "
+                "ago; resuming from %s (%s)",
+                _ts(start),
+                window,
+                _ts(floor),
+                "backfill_days = %d" % window
+                if backfill
+                else "backfill = false: older records are not sent",
+            )
+            start = floor
+        self._advance(start)
+        if self.reader is None:
+            self._go_live()
+            return
+        if case_a:
+            until = int(now) + MAX_FUTURE_SKEW_S
+            total = self.reader.count(start, until + 1)
+            if total:
+                self._log_history_start(start, until, "oldest first", total)
+            else:
+                self._log_no_record_yet()
+        if not self._forward():
+            return
+        self._case_a_pending = False
+        # Case B, unless everything above the floor is known to be handled already.
+        if backfill and (self.history_hi is None or self.history_hi > floor + 1):
+            if not state["has_oldest"]:
+                if not self._oldest_missing_logged:
+                    log.info(
+                        "SmartMixin: the server does not report its oldest record; history "
+                        "before %s is not sent",
+                        _ts(newest if newest is not None else self.cursor),
+                    )
+                    self._oldest_missing_logged = True
+            elif oldest is not None and not self._history(floor, oldest):
+                return
+        self._go_live()
+
+    def _log_no_record_yet(self):
+        if self.log_success:
+            log.info(
+                "SmartMixin: SmartMixin has no record from this station yet; "
+                "sending new records from now on"
+            )
+
+    def _log_history_start(self, floor, hi, order, total):
+        log.info(
+            "SmartMixin: sending history from %s to %s (%s, up to %s, about %s)",
+            _ts(floor),
+            _ts(hi),
+            order,
+            _plural(total, "record"),
+            _estimate(total, self.limit),
+        )
+
+    def _read_state(self):
+        """GET /state. Returns {"newest", "oldest": int or None, "has_oldest": bool}; raises
+        Pause when it cannot be used. Also applies the server's clock and records limit, and
+        re-reads the archive columns. An older server sends no `oldest` (has_oldest False)."""
         try:
             reply = self.client.get_state()
         except TransportError as e:
@@ -770,65 +931,36 @@ class SmartMixinThread(weewx.restx.RESTThread):
             raise self._backoff("unreadable reply to the state request (HTTP %d)" % reply.status)
         # A 200 here does not end a failure streak: only a POST 2xx (_on_success) or a sync
         # with nothing left to post (_go_live) does, or a failing POST would never back off.
-        now = self._now()
-        newest = None if newest is None else int(newest)
-        self._check_clock(state.get("server_time"), now)
+        self._check_clock(state.get("server_time"), self._now())
         limit = state.get("max_records_per_request")
         self.limit = (
             min(MAX_RECORDS, int(limit)) if _is_whole(limit) and limit >= 1 else MAX_RECORDS
         )
         self._load_columns()
+        oldest = state.get("oldest")
+        has_oldest = "oldest" in state and (oldest is None or _is_whole(oldest))
+        return {
+            "newest": None if newest is None else int(newest),
+            "oldest": int(oldest) if has_oldest and oldest is not None else None,
+            "has_oldest": has_oldest,
+        }
 
-        known = [t for t in (self.cursor, newest) if t is not None]
-        if not known and self.unsent_after is not None:
-            known = [self.unsent_after]
-        self.unsent_after = None
-        if not known:
-            self._go_live()
-            if self.log_success:
-                log.info(
-                    "SmartMixin: SmartMixin has no record from this station yet; "
-                    "sending new records from now on"
-                )
-            return
-        start = max(known)
-        floor = int(now) - RESUME_MAX_DAYS * 86400
-        if start < floor:
-            log.info(
-                "SmartMixin: the last record SmartMixin has is from %s, more than %d days "
-                "ago; resuming from %s (this version does not send older records)",
-                _ts(start),
-                RESUME_MAX_DAYS,
-                _ts(floor),
-            )
-            start = floor
-        self._advance(start)
-        if self.reader is None:
-            self._go_live()
-            return
-
+    def _forward(self):
+        """Posts every archive record after the cursor, oldest first, in batches. Returns False
+        when the thread was asked to stop."""
         self._stats = {"records": 0, "stored": 0, "duplicates": 0}
         first = last = None
         while True:
             if self.stop_event.is_set():
-                return
-            until = int(self._now()) + MAX_FUTURE_SKEW_S
-            rows = self.reader.read_after(self.cursor, until, self.limit)
-            if not rows:
-                break
-            records = [
-                r for r in (clean_record(row, self.exclude, None) for row in rows) if r is not None
-            ]
-            for body, chunk in encode_chunks(records, self.limit, MAX_BODY_BYTES):
-                self._post_chunk(body, chunk, live=False)
-                first = chunk[0]["dateTime"] if first is None else first
-                last = chunk[-1]["dateTime"]
-            self._advance(rows[-1]["dateTime"])
-            if len(rows) < self.limit:
+                return False
+            n, batch_first, batch_last = self._forward_batch()
+            if batch_first is not None:
+                first = batch_first if first is None else first
+                last = batch_last
+            if n < self.limit:
                 break
             if self._sleep(CATCHUP_PAUSE_S):
-                return
-        self._go_live()
+                return False
         if self._stats["records"] and self.log_success:
             log.info(
                 "SmartMixin: caught up %s from %s to %s (stored %d, duplicates %d)",
@@ -838,10 +970,86 @@ class SmartMixinThread(weewx.restx.RESTThread):
                 self._stats["stored"],
                 self._stats["duplicates"],
             )
+        return True
+
+    def _forward_batch(self, live=False):
+        """One batch after the cursor. Returns (rows read, first posted, last posted)."""
+        until = int(self._now()) + MAX_FUTURE_SKEW_S
+        rows = self.reader.read_after(self.cursor, until, self.limit)
+        if not rows:
+            return 0, None, None
+        records = [
+            r for r in (clean_record(row, self.exclude, None) for row in rows) if r is not None
+        ]
+        first = last = None
+        for body, chunk in encode_chunks(records, self.limit, MAX_BODY_BYTES):
+            self._post_chunk(body, chunk, live=live)
+            first = chunk[0]["dateTime"] if first is None else first
+            last = chunk[-1]["dateTime"]
+        self._advance(rows[-1]["dateTime"])
+        return len(rows), first, last
+
+    def _history(self, floor, oldest):
+        """Case B: archive records with floor < dateTime < the server's oldest, newest first,
+        one batch at a time, each request ascending inside. The newest chunk of a batch goes
+        first, so a pause in the middle of a batch never leaves a hole under the server's
+        oldest. Live records are topped up every TOPUP_EVERY_S. Returns False when the thread
+        was asked to stop."""
+        hi = oldest if self.history_hi is None else min(oldest, self.history_hi)
+        if hi - floor <= 1:
+            return True
+        total = self.reader.count(floor, hi)
+        if not total:
+            return True
+        if not self._history_logged:  # once per process, not again after each pause
+            self._log_history_start(floor, hi, "newest first", total)
+            self._history_logged = True
+        batches = 0
+        last_topup = self._now()
+        while True:
+            if self.stop_event.is_set():
+                return False
+            rows = self.reader.read_before(floor, hi, self.limit)
+            if not rows:
+                break
+            records = [
+                r for r in (clean_record(row, self.exclude, None) for row in rows) if r is not None
+            ]
+            chunks = list(encode_chunks(records, self.limit, MAX_BODY_BYTES))
+            for body, chunk in reversed(chunks):
+                self._post_chunk(body, chunk, live=False, history=True)
+                if self._history_top is None:
+                    self._history_top = chunk[-1]["dateTime"]
+            hi = rows[0]["dateTime"]
+            self._history_done(hi)
+            batches += 1
+            if self.log_success and batches % HISTORY_PROGRESS_EVERY == 0:
+                log.info(
+                    "SmartMixin: history: %s sent so far, down to %s",
+                    _plural(self._hstats["records"], "record"),
+                    _ts(hi),
+                )
+            if len(rows) < self.limit:
+                break
+            if self._now() - last_topup >= TOPUP_EVERY_S:
+                self._forward_batch(live=True)
+                last_topup = self._now()
+            if self._sleep(CATCHUP_PAUSE_S):
+                return False
+        if self._hstats["records"] and self.log_success:
+            log.info(
+                "SmartMixin: history sent: %s from %s to %s (stored %d, duplicates %d)",
+                _plural(self._hstats["records"], "record"),
+                _ts(hi),
+                _ts(self._history_top),
+                self._hstats["stored"],
+                self._hstats["duplicates"],
+            )
+        return True
 
     # -- posting -----------------------------------------------------------------------------
 
-    def _post_chunk(self, body, chunk, live):
+    def _post_chunk(self, body, chunk, live, history=False):
         first, last = chunk[0]["dateTime"], chunk[-1]["dateTime"]
         if _debug_level() >= 2:
             log.debug(
@@ -861,33 +1069,36 @@ class SmartMixinThread(weewx.restx.RESTThread):
                 _plural(len(chunk), "record"),
                 len(body),
             )
-            self._advance(last)
+            self._handled(chunk, history)
             return
+        self._pace()
         try:
             reply = self.client.post(body)
         except TransportError as e:
             raise self._transport_pause(e) from None
+        finally:
+            self._last_post_at = self._now()
         action = classify(reply.status, reply.code, reply.retry_after, self._now())
         if action.kind == OK:
-            self._on_success(reply, chunk, live)
-            self._advance(last)
+            self._on_success(reply, chunk, live, history)
+            self._handled(chunk, history)
             return
         if action.kind == SKIP:
             self._on_refused(reply, chunk)
-            self._advance(last)
+            self._handled(chunk, history)
             return
         if action.kind == SPLIT:
-            self._split(reply, chunk, live)
+            self._split(reply, chunk, live, history)
             return
         raise self._pause_for(action, reply)
 
-    def _split(self, reply, chunk, live):
+    def _split(self, reply, chunk, live, history=False):
         if len(chunk) == 1:
             log.error(
                 "SmartMixin: record %s is too large for the server (HTTP 413); skipped",
                 _ts(chunk[0]["dateTime"]),
             )
-            self._advance(chunk[0]["dateTime"])
+            self._handled(chunk, history)
             return
         if not self._split_warned:
             log.warning(
@@ -897,13 +1108,37 @@ class SmartMixinThread(weewx.restx.RESTThread):
             )
             self._split_warned = True
         middle = len(chunk) // 2
-        for half in (chunk[:middle], chunk[middle:]):
-            for body, sub in encode_chunks(half, self.limit, MAX_BODY_BYTES):
-                self._post_chunk(body, sub, live)
+        halves = (chunk[:middle], chunk[middle:])
+        if history:  # newer half first, so the server's oldest never skips a hole
+            halves = halves[::-1]
+        for half in halves:
+            subs = list(encode_chunks(half, self.limit, MAX_BODY_BYTES))
+            for body, sub in reversed(subs) if history else subs:
+                self._post_chunk(body, sub, live, history)
+
+    def _pace(self):
+        """At least CATCHUP_PAUSE_S between two POSTs, whatever posts them (batches, the chunks
+        of one batch, 413 halves, top-ups): at most 30 a minute against the server's 60."""
+        if self._last_post_at is None:
+            return
+        wait = self._last_post_at + CATCHUP_PAUSE_S - self._now()
+        if wait > 0 and self._sleep(wait):
+            raise Pause(0)  # stopping: run_loop exits before any other request
+
+    def _handled(self, chunk, history):
+        """The chunk is done with (accepted, or refused for good)."""
+        if history:
+            self._history_done(chunk[0]["dateTime"])
+        else:
+            self._advance(chunk[-1]["dateTime"])
 
     def _advance(self, ts):
         if self.cursor is None or ts > self.cursor:
             self.cursor = ts
+
+    def _history_done(self, ts):
+        if self.history_hi is None or ts < self.history_hi:
+            self.history_hi = ts
 
     def _go_live(self):
         """The catch-up is done: nothing is left to post, so a failure streak is over."""
@@ -920,7 +1155,7 @@ class SmartMixinThread(weewx.restx.RESTThread):
         self.failing_since = None
         self.failures = 0
 
-    def _on_success(self, reply, chunk, live):
+    def _on_success(self, reply, chunk, live, history=False):
         self._on_reply_ok()
         counts = reply.body
         if counts is None:
@@ -930,9 +1165,10 @@ class SmartMixinThread(weewx.restx.RESTThread):
             )
             counts = {}
         stored, duplicates = _count(counts, "stored"), _count(counts, "duplicates")
-        self._stats["records"] += len(chunk)
-        self._stats["stored"] += stored
-        self._stats["duplicates"] += duplicates
+        stats = self._hstats if history else self._stats
+        stats["records"] += len(chunk)
+        stats["stored"] += stored
+        stats["duplicates"] += duplicates
         if live and self.log_success:
             log.info(
                 "SmartMixin: published %s up to %s (stored %d, duplicates %d)",
@@ -1134,6 +1370,8 @@ class Settings:
         "exclude",
         "data_binding",
         "skip_upload",
+        "backfill",
+        "backfill_days",
     )
 
     def __init__(self, **values):
@@ -1180,6 +1418,16 @@ def parse_settings(site_dict, config_dict):
             % (TIMEOUT_MIN_S, TIMEOUT_MAX_S)
         )
 
+    backfill_days = str(site_dict.get("backfill_days", BACKFILL_DAYS_DEFAULT)).strip()
+    if (
+        not _DIGITS_RE.fullmatch(backfill_days)
+        or not BACKFILL_DAYS_MIN <= int(backfill_days) <= BACKFILL_DAYS_MAX
+    ):
+        raise ConfigError(
+            "backfill_days must be a whole number of days from %d to %d"
+            % (BACKFILL_DAYS_MIN, BACKFILL_DAYS_MAX)
+        )
+
     data_binding = site_dict.get("data_binding") or config_dict.get("StdArchive", {}).get(
         "data_binding", "wx_binding"
     )
@@ -1196,6 +1444,8 @@ def parse_settings(site_dict, config_dict):
         exclude=parse_exclude_fields(site_dict.get("exclude_fields")),
         data_binding=data_binding,
         skip_upload=_option_bool(site_dict, "skip_upload", False),
+        backfill=_option_bool(site_dict, "backfill", True),
+        backfill_days=int(backfill_days),
     )
 
 
@@ -1246,16 +1496,18 @@ class SmartMixin(weewx.restx.StdRESTful):
             log_failure=settings.log_failure,
             timeout=settings.timeout,
             skip_upload=settings.skip_upload,
+            backfill_days=settings.backfill_days if settings.backfill else None,
         )
         self.archive_thread.start()
         self.bind(weewx.NEW_ARCHIVE_RECORD, self.new_archive_record)
         log.info(
             "SmartMixin: version %s; uploading archive records to %s with key %s...; "
-            "excluded fields: %s%s",
+            "excluded fields: %s; history: %s%s",
             VERSION,
             settings.post_url,
             client.key_prefix,
             ", ".join(sorted(settings.exclude)) or "none",
+            "up to %d days" % settings.backfill_days if settings.backfill else "off",
             " (skip_upload: nothing is sent)" if settings.skip_upload else "",
         )
 

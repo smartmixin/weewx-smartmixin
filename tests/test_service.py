@@ -75,6 +75,7 @@ def test_startup_info_line(server, service_config, caplog):
     assert line, infos
     assert KEY_PREFIX in line[0]
     assert "lightning_distance" in line[0]
+    assert "history: up to 365 days" in line[0]
 
 
 def test_record_queued_is_a_copy(server, service_config):
@@ -144,6 +145,19 @@ def test_thread_gets_settings(server, service_config):
         assert thread.client.timeout == 30
         assert thread.manager_dict["table_name"] == "archive"
         assert KEY not in repr(thread.client)
+        assert thread.backfill_days == 365
+    finally:
+        svc.shutDown()
+
+
+@pytest.mark.parametrize(
+    "section, expected",
+    [({"backfill_days": "30"}, 30), ({"backfill": "false", "backfill_days": "30"}, None)],
+)
+def test_thread_gets_backfill(server, service_config, section, expected):
+    svc = sm.SmartMixin(FakeEngine(), service_config(**section))
+    try:
+        assert svc.archive_thread.backfill_days == expected
     finally:
         svc.shutDown()
 

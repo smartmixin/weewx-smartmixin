@@ -19,7 +19,7 @@ from io import StringIO
 import configobj
 from weecfg.extension import ExtensionInstaller
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 CONFIG = """
 [StdRESTful]
@@ -27,6 +27,11 @@ CONFIG = """
         # The upload key of your SmartMixin station, shown in the SmartMixin app.
         # Optional: archive fields that are never sent, for example
         #   exclude_fields = lightning_distance
+        # Optional: at first start, the history of your archive is sent, up to
+        # backfill_days back (1 to 3650, default 365). To send no history at all, use
+        # backfill = false.
+        # backfill_days = 365
+        # backfill = false
         key = replace_me
 """
 

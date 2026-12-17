@@ -36,7 +36,8 @@ no access to your SmartMixin account.
 
 ## Install
 
-1. Download `weewx-smartmixin-X.Y.Z.zip`.
+1. Download `weewx-smartmixin-X.Y.Z.zip` from the
+   [latest release](https://github.com/smartmixin/weewx-smartmixin/releases/latest).
 2. Install it from the file:
 
    ```shell
@@ -49,7 +50,20 @@ no access to your SmartMixin account.
    sudo weectl extension install weewx-smartmixin-X.Y.Z.zip --config /etc/weewx/weewx.conf
    ```
 
-   On WeeWX 4.10: `sudo wee_extension --install weewx-smartmixin-X.Y.Z.zip`.
+   On WeeWX 5, `weectl` can also download the latest release itself, in place of steps 1 and 2:
+
+   ```shell
+   weectl extension install https://github.com/smartmixin/weewx-smartmixin/releases/latest/download/weewx-smartmixin.zip
+   ```
+
+   or, with a Debian/RPM package install:
+
+   ```shell
+   sudo weectl extension install https://github.com/smartmixin/weewx-smartmixin/releases/latest/download/weewx-smartmixin.zip --config /etc/weewx/weewx.conf
+   ```
+
+   On WeeWX 4.10: `sudo wee_extension --install weewx-smartmixin-X.Y.Z.zip` (4.10 cannot
+   install from a URL).
 3. Open `weewx.conf` and replace `replace_me` with your upload key:
 
    ```ini
@@ -249,12 +263,23 @@ pytest
 - Tests never reach a real server: they use a fake server, and a real HTTP server on
   127.0.0.1 for the wire tests.
 - `python tools/build_zip.py` writes `dist/weewx-smartmixin-X.Y.Z.zip`.
-- CI (`.gitlab-ci.yml`) runs ruff, the tests on Python 3.7 to 3.13 with WeeWX 5.0.2, 5.4.0
-  and 5.6.0, a best-effort WeeWX 4.10.2 job, and installs the zip with `weectl` into a fresh
-  station.
+- CI (`.github/workflows/ci.yml`) runs ruff, the tests on Python 3.7 to 3.13 with WeeWX
+  5.0.2, 5.4.0 and 5.6.0, a best-effort WeeWX 4.10.2 job, and installs the zip with `weectl`
+  into a fresh station (`tools/check_install.sh`).
+- Releasing: `VERSION` must be the same in `install.py` and `bin/user/smartmixin.py`, and the
+  version's section in `CHANGELOG.md` must be dated. Then push a `vX.Y.Z` tag on a master commit.
+  `.github/workflows/release.yml` runs the whole CI, checks the tag against `VERSION` and the
+  CHANGELOG, publishes a GitHub Release with the zip, then installs it from its download URLs.
 - `tests/fixtures/ingest_contract_weewx.json` is a copy of the `protocols.weewx` block of the
   backend's `ingest_contract.json`. When the backend contract changes, update the copy in the
   same change; `tests/test_contract.py` checks the extension against it.
+
+## Support and security
+
+- Bugs and questions: [GitHub issues](https://github.com/smartmixin/weewx-smartmixin/issues).
+  Logs are safe to share: the extension only ever logs the first four characters of the key.
+  Never paste the key itself, or your `weewx.conf`.
+- Security problems: see [SECURITY.md](SECURITY.md), not a public issue.
 
 ## License
 

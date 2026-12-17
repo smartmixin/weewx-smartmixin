@@ -11,6 +11,7 @@
   "method": "POST",
   "path": "/api/push/v1/weewx",
   "response_codes": {
+    "client_unsupported": 403,
     "future_timestamp": 400,
     "insecure_transport": 403,
     "invalid_payload": 400,
@@ -27,7 +28,10 @@
     "oldest",
     "protocol",
     "server_time",
-    "max_records_per_request"
+    "max_records_per_request",
+    "client",
+    "min_post_interval_s",
+    "backfill_max_days"
   ],
   "state_method": "GET",
   "state_url": "https://ingest.smartmixin.io/api/push/v1/weewx/state",

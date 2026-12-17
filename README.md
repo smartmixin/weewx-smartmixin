@@ -3,7 +3,7 @@
 A [WeeWX](https://weewx.com) extension that uploads your station's archive records to a
 [SmartMixin](https://smartmixin.io) push station.
 
-Status: beta (0.2). License: GPL-3.0-only (see `LICENSE`).
+Status: beta (0.3). License: GPL-3.0-only (see `LICENSE`).
 
 ## What it does
 
@@ -61,7 +61,7 @@ no access to your SmartMixin account.
 4. Restart WeeWX, for example `sudo systemctl restart weewx`.
 
 The log then shows a line like
-`SmartMixin: version 0.2.0; uploading archive records to https://ingest.smartmixin.io/api/push/v1/weewx with key abcd...; excluded fields: none; history: up to 365 days`.
+`SmartMixin: version 0.3.0; uploading archive records to https://ingest.smartmixin.io/api/push/v1/weewx with key abcd...; excluded fields: none; history: up to 365 days`.
 The history is sent first (see [History](#history-backfill)), then records are sent at each
 archive interval.
 
@@ -146,6 +146,27 @@ sees it, so an outage does not lose records, within the limits below.
   the future (`future_timestamp`): keep the station and computer clocks right.
 - A batch SmartMixin refuses (`invalid_payload`, `future_timestamp`) is not sent again; the
   log says why. Any other error, including an HTTP 400 from a proxy on the way, is retried.
+- If SmartMixin keeps refusing the same records for more than 24 hours with an error this
+  version does not know, the extension sends them in smaller requests and skips only the ones
+  still refused, each with an error in the log. New records then go out again, and later
+  records refused with the same error are skipped without waiting another day. If SmartMixin
+  refuses every record it is sent, nothing is skipped: the records stay in your archive and
+  are sent once SmartMixin accepts them. The 24 hours start again when WeeWX restarts.
+
+## What SmartMixin can adjust
+
+Nothing to configure here. Each time the extension asks SmartMixin where to resume (at
+start, after any failed upload, and at least once a day; if that daily request fails, uploads
+go on and it is tried again an hour later), SmartMixin may tell it
+
+- to leave more time between the requests of a catch-up or of the history (up to 10
+  minutes). New records are not held back.
+- to send less history than `backfill_days` for now, when its servers are busy. This never
+  raises `backfill_days` and never shortens the catch-up after an outage. The older history
+  is sent when the limit is lifted, except the part a first start had not reached yet when
+  the limit came: that part is not sent.
+- that a newer version of the extension is available: a warning in the log, at most once a
+  day, with SmartMixin's message.
 
 ## Log messages
 
@@ -164,6 +185,7 @@ characters do.
 | `future_timestamp` | Records dated in the future (more than an hour ahead). | Fix the computer's clock: is NTP running? |
 | `too_many_records` | A request was too large. The extension splits it and continues. | Nothing. |
 | `method_not_allowed` | The server does not take uploads at this address (HTTP 405). The extension checks again every hour. | Remove `server_url` from `weewx.conf`, or fix it. |
+| `client_unsupported` | SmartMixin no longer accepts this version of the extension. The extension checks again every hour. | Update the extension (see [Upgrade and uninstall](#upgrade-and-uninstall)), then restart WeeWX. |
 
 Other messages:
 
@@ -175,6 +197,12 @@ Other messages:
 - `sending history from ... to ...`: the history starts (see [History](#history-backfill)).
   With `log_success`, `history: N records sent so far, down to ...` follows every 20
   batches, and `history sent: ...` or `caught up ...` when it is done.
+- `update available: ...`: a newer version of the extension is available. Nothing stops
+  working; update when you can (see [Upgrade and uninstall](#upgrade-and-uninstall)).
+- `SmartMixin limits the history to N days for now`: see
+  [What SmartMixin can adjust](#what-smartmixin-can-adjust).
+- `the server has refused record ... for more than 24 hours ...; skipped`: see
+  [When uploads fail](#when-uploads-fail). Updating the extension may help.
 - `the server does not report its oldest record; history before ... is not sent`: the
   SmartMixin server is older than this extension. Records older than what SmartMixin has are
   not sent; everything else works.

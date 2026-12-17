@@ -51,6 +51,7 @@ def test_response_codes_known(contract):
 
 # What the extension does with each published (code, status), as the README tells the user.
 EXPECTED_ACTIONS = {
+    "client_unsupported": sm.BLOCK,
     "unknown_key": sm.BLOCK,
     "too_many_failures": sm.PAUSE,
     "push_stations_disabled": sm.PAUSE,
@@ -89,6 +90,7 @@ def test_known_codes_cover_be4():
         "too_many_records",
         "protocol_mismatch",
         "method_not_allowed",
+        "client_unsupported",
     } <= set(sm.KNOWN_CODES)
 
 
@@ -116,20 +118,26 @@ def test_state_fields(contract, thread_factory, fake_server, fake_clock, monkeyp
     """The extension reads only the /state fields the server publishes, and the fake server
     answers with exactly those."""
     published = set(contract["state_fields"])
-    assert {"newest", "oldest"} <= published
+    hooks = {"client", "min_post_interval_s", "backfill_max_days"}
+    assert {"newest", "oldest"} | hooks <= published
     body = _ReadSpy(
         newest=None,
         oldest=None,
         protocol="weewx",
         server_time=fake_clock.t,
         max_records_per_request=contract["max_records_per_request"],
+        client={"latest": "0.3.0", "status": "outdated", "message": "update"},
+        min_post_interval_s=5,
+        backfill_max_days=30,
     )
     assert set(body) == published
-    thread = thread_factory()
+    thread = thread_factory(backfill_days=365)
     monkeypatch.setattr(
         thread.client, "get_state", lambda: sm.ServerReply(200, None, None, body, None)
     )
     thread._read_state()
     assert body.read, "the spy saw no read: the test would pass vacuously"
     assert body.read <= published
+    # The 0.3.0 hooks are read, so the server can rely on them.
+    assert hooks <= body.read
     assert set(fake_server.state_body()) == published

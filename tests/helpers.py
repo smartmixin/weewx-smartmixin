@@ -29,6 +29,9 @@ TEST_STATE_URL = TEST_URL + "/state"
 # 2025-12-16 10:15:00 UTC, the fixture record time.
 T0 = 1765880100
 
+# What FakeServer sends in /state `client` by default.
+LATEST = "0.3.0"
+
 WEEWX_VERSION = tuple(int(x) for x in weewx.__version__.split(".")[:2])
 
 
@@ -187,9 +190,12 @@ class FakeServer:
     """Stands in for `opener.open`. Simulates the SmartMixin WeeWX endpoint:
 
     - GET  .../state  -> {"newest", "oldest", "protocol", "server_time",
-                          "max_records_per_request"}; `oldest` is the smallest stored dateTime
+                          "max_records_per_request", "client", "min_post_interval_s",
+                          "backfill_max_days"}; `oldest` is the smallest stored dateTime
                           (or the `oldest` attribute when nothing is stored), and is left out
-                          with omit_oldest=True, as an older backend would
+                          with omit_oldest=True, as an older backend would. The last three
+                          (0.3.0 hooks) are left out with omit_compat=True, as a backend from
+                          before them would
     - POST ...        -> stores records by dateTime, counts duplicates, moves `newest` forward
 
     Scripted replies (status, body, headers) or exceptions are consumed first, per method.
@@ -200,6 +206,11 @@ class FakeServer:
         self.newest = newest
         self.oldest = None
         self.omit_oldest = omit_oldest
+        # 0.3.0 hooks, as the backend sends them when it has nothing special to say.
+        self.client = {"latest": LATEST, "status": "ok", "message": None}
+        self.min_post_interval_s = 2
+        self.backfill_max_days = None
+        self.omit_compat = False
         self.max_records = max_records
         self.server_time_offset = 0
         self.requests = []
@@ -240,9 +251,15 @@ class FakeServer:
             "protocol": "weewx",
             "server_time": int(self.clock.now()) + self.server_time_offset,
             "max_records_per_request": self.max_records,
+            "client": self.client,
+            "min_post_interval_s": self.min_post_interval_s,
+            "backfill_max_days": self.backfill_max_days,
         }
         if self.omit_oldest:
             del state["oldest"]
+        if self.omit_compat:
+            for name in ("client", "min_post_interval_s", "backfill_max_days"):
+                del state[name]
         return state
 
     # -- inspection ------------------------------------------------------------------------

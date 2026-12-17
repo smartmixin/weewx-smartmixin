@@ -59,7 +59,7 @@ from weeutil.weeutil import timestamp_to_string, to_bool
 
 log = logging.getLogger(__name__)
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 DEFAULT_SERVER_URL = "https://ingest.smartmixin.io/api/push/v1/weewx"
 
@@ -77,7 +77,11 @@ KEY_LENGTH = 24
 KEY_PREFIX_LENGTH = 4
 
 # Timings, in seconds.
+# Between two requests of a catch-up or a history; the server may ask for more, up to
+# POST_INTERVAL_MAX_S (/state min_post_interval_s), never for less.
 CATCHUP_PAUSE_S = 2
+POST_INTERVAL_MIN_S = CATCHUP_PAUSE_S
+POST_INTERVAL_MAX_S = 600
 BLOCKED_RETRY_S = 3600
 BACKOFF_START_S = 60
 BACKOFF_MAX_S = 1800
@@ -95,6 +99,21 @@ MAX_FUTURE_SKEW_S = 3600
 FAILING_ERROR_AFTER_S = 24 * 3600
 ISSUES_LOG_EVERY_S = 3600
 RESUME_MAX_DAYS = 7
+# The server's upgrade notice (/state client.status "outdated") is logged at most this often.
+NOTICE_EVERY_S = 24 * 3600
+# A client that never fails reads /state this often anyway (notice, pacing, history cap), and
+# tries again this soon when that read fails (it then stays live: POSTs say whether uploads
+# work).
+STATE_REFRESH_S = 24 * 3600
+STATE_RETRY_S = 3600
+# A 400 with SmartMixin's error envelope and a code this version does not know is retried
+# like any transient error, but after this long on the same records they are sent in smaller
+# requests and only the refused ones are skipped: a server-side mistake cannot stall the
+# uploads forever.
+UNKNOWN_400_SKIP_AFTER_S = 24 * 3600
+# A bisection that has this many records refused and none accepted yet stops: the server
+# refuses everything, and bisecting the rest would cost a request per record for nothing.
+VALVE_MAX_UNPROVEN = 32
 
 # History (backfill).
 BACKFILL_DAYS_DEFAULT = 365
@@ -143,6 +162,7 @@ KNOWN_CODES = (
     "future_timestamp",
     "too_many_records",
     "method_not_allowed",
+    "client_unsupported",
 )
 
 _KEY_RE = re.compile("[%s]{%d}" % (KEY_ALPHABET, KEY_LENGTH))
@@ -165,6 +185,14 @@ class TransportError(Exception):
     def __init__(self, message, cert_problem=False):
         super().__init__(message)
         self.cert_problem = cert_problem
+
+
+class _ValveStop(Exception):
+    """Inside the unknown-400 bisection: a record outside the stuck range is refused too."""
+
+    def __init__(self, reply):
+        super().__init__(reply.code)
+        self.reply = reply
 
 
 class Pause(Exception):
@@ -417,11 +445,39 @@ def _plural(n, word):
     return "%d %s%s" % (n, word, "" if n == 1 else "s")
 
 
-def _estimate(records, limit):
-    """Rough time to send `records`: one request per batch, CATCHUP_PAUSE_S apart, plus about
-    a second of server time each."""
+def _estimate(records, limit, pause=CATCHUP_PAUSE_S):
+    """Rough time to send `records`: one request per batch, `pause` apart, plus about a second
+    of server time each."""
     requests = -(-records // max(1, limit))
-    return _duration(requests * (CATCHUP_PAUSE_S + 1))
+    return _duration(requests * (pause + 1))
+
+
+def server_post_interval(value):
+    """/state min_post_interval_s: seconds between catch-up and history requests, clamped to
+    POST_INTERVAL_MIN_S .. POST_INTERVAL_MAX_S. Missing or unreadable: CATCHUP_PAUSE_S."""
+    if not _is_whole(value):
+        return CATCHUP_PAUSE_S
+    return max(POST_INTERVAL_MIN_S, min(POST_INTERVAL_MAX_S, int(value)))
+
+
+def server_backfill_cap(value):
+    """/state backfill_max_days: a whole number of days >= 1, or None (no cap) when missing,
+    null or unreadable."""
+    if _is_whole(value) and value >= 1:
+        return int(value)
+    return None
+
+
+def _is_unknown_400(reply):
+    """A 400 in SmartMixin's error envelope ({"detail": {"code": ...}}) with a code this
+    version does not treat as a refusal. A 400 without a readable code (a proxy, an HTML page)
+    is not one."""
+    return (
+        reply.status == 400
+        and reply.code is not None
+        and reply.code not in REFUSED_CODES
+        and reply.code != "push_stations_disabled"
+    )
 
 
 def _count(mapping, name):
@@ -647,6 +703,7 @@ class SmartMixinThread(weewx.restx.RESTThread):
         now=None,
         sleep=None,
         backfill_days=None,
+        monotonic=None,
     ):
         """backfill_days: how far back history goes (days), or None for no history at all
         (backfill = false)."""
@@ -667,6 +724,9 @@ class SmartMixinThread(weewx.restx.RESTThread):
         self.reader = reader
         self.stop_event = threading.Event()
         self._now = now or time.time
+        # Durations that must not jump with the wall clock (NTP setting the clock of a
+        # computer without RTC at boot).
+        self._mono = monotonic or time.monotonic
         self._sleep = sleep or self.stop_event.wait
         self._random = random.Random()
 
@@ -698,6 +758,24 @@ class SmartMixinThread(weewx.restx.RESTThread):
         self._case_a_pending = False
         self._oldest_missing_logged = False
         self._last_post_at = None
+        # Server-tunable (from /state): seconds between catch-up and history requests, and a
+        # cap on backfill_days. Absent: CATCHUP_PAUSE_S and no cap, as in 0.2.0.
+        self.post_interval = CATCHUP_PAUSE_S
+        self.backfill_cap = None
+        self._cap_logged = None
+        self._notice_at = None
+        self._non_json_at = None
+        # When /state was last read (_mono): a client that never fails still reads it once a
+        # day, so the notice and the pacing reach it.
+        self._state_at = None
+        # Unknown-400 safety valve, per direction (False: forward, True: history): the records
+        # stuck behind an unknown 400, as (first, last, since) with `since` from _mono.
+        self._stuck = {False: None, True: None}
+        self._valve_state = None
+        # Unknown 400 codes already shown to refuse single records (a bisection skipped some
+        # and the server accepted others): code -> when last seen (_mono). While seen within a
+        # day, a new refusal with that code is bisected at once instead of after a day.
+        self._proven = {}
 
     # -- lifecycle ---------------------------------------------------------------------------
 
@@ -761,6 +839,12 @@ class SmartMixinThread(weewx.restx.RESTThread):
 
     def handle(self, items):
         """One wake-up of the loop, with the records taken from the queue."""
+        if (
+            self.mode == LIVE
+            and self._state_at is not None
+            and self._mono() - self._state_at >= STATE_REFRESH_S
+        ):
+            self._refresh_state()
         if self._now() < self.not_before:
             if items:
                 self._left_in_archive(items)
@@ -836,8 +920,17 @@ class SmartMixinThread(weewx.restx.RESTThread):
         now = self._now()
         newest, oldest = state["newest"], state["oldest"]
         backfill = self.backfill_days is not None
-        window = self.backfill_days if backfill else RESUME_MAX_DAYS
+        if backfill:
+            # History goes back `days`: backfill_days, or less if the server caps it. The cap
+            # is for history only (case A, case B): the catch-up after an outage still covers
+            # backfill_days, or the records of the outage would never be sent. A first start
+            # still under way in this process is history, so the cap stops it too.
+            days = self._history_days()
+            window = days if self._case_a_pending else self.backfill_days
+        else:
+            days = window = RESUME_MAX_DAYS
         floor = max(int(now) - window * 86400, HISTORY_MIN_TS)
+        history_floor = max(int(now) - days * 86400, HISTORY_MIN_TS)
 
         known = [t for t in (self.cursor, newest) if t is not None]
         case_a = backfill and newest is None and (not known or self._case_a_pending)
@@ -845,8 +938,8 @@ class SmartMixinThread(weewx.restx.RESTThread):
             self._case_a_pending = True
             # Everything above the floor goes through the forward catch-up: a batch refused
             # there is below the server's oldest later, and must not come back as history.
-            self._history_done(floor + 1)
-            known.append(floor)
+            self._history_done(history_floor + 1)
+            known.append(history_floor)
         elif not known and self.unsent_after is not None:
             known = [self.unsent_after]
         self.unsent_after = None
@@ -862,7 +955,11 @@ class SmartMixinThread(weewx.restx.RESTThread):
                 _ts(start),
                 window,
                 _ts(floor),
-                "backfill_days = %d" % window
+                (
+                    "backfill_days = %d" % window
+                    if window == self.backfill_days
+                    else "SmartMixin limits the history to %d days for now" % days
+                )
                 if backfill
                 else "backfill = false: older records are not sent",
             )
@@ -882,7 +979,7 @@ class SmartMixinThread(weewx.restx.RESTThread):
             return
         self._case_a_pending = False
         # Case B, unless everything above the floor is known to be handled already.
-        if backfill and (self.history_hi is None or self.history_hi > floor + 1):
+        if backfill and (self.history_hi is None or self.history_hi > history_floor + 1):
             if not state["has_oldest"]:
                 if not self._oldest_missing_logged:
                     log.info(
@@ -891,7 +988,7 @@ class SmartMixinThread(weewx.restx.RESTThread):
                         _ts(newest if newest is not None else self.cursor),
                     )
                     self._oldest_missing_logged = True
-            elif oldest is not None and not self._history(floor, oldest):
+            elif oldest is not None and not self._history(history_floor, oldest):
                 return
         self._go_live()
 
@@ -909,8 +1006,24 @@ class SmartMixinThread(weewx.restx.RESTThread):
             _ts(hi),
             order,
             _plural(total, "record"),
-            _estimate(total, self.limit),
+            _estimate(total, self.limit, self.post_interval),
         )
+
+    def _history_days(self):
+        """backfill_days, or the server's cap when lower (logged once per cap value)."""
+        cap = self.backfill_cap
+        if cap is None or cap >= self.backfill_days:
+            self._cap_logged = None
+            return self.backfill_days
+        if self._cap_logged != cap:
+            log.info(
+                "SmartMixin: SmartMixin limits the history to %d days for now "
+                "(backfill_days = %d): older history is not sent while it does",
+                cap,
+                self.backfill_days,
+            )
+            self._cap_logged = cap
+        return cap
 
     def _read_state(self):
         """GET /state. Returns {"newest", "oldest": int or None, "has_oldest": bool}; raises
@@ -936,6 +1049,7 @@ class SmartMixinThread(weewx.restx.RESTThread):
         self.limit = (
             min(MAX_RECORDS, int(limit)) if _is_whole(limit) and limit >= 1 else MAX_RECORDS
         )
+        self._apply_hooks(state)
         self._load_columns()
         oldest = state.get("oldest")
         has_oldest = "oldest" in state and (oldest is None or _is_whole(oldest))
@@ -944,6 +1058,53 @@ class SmartMixinThread(weewx.restx.RESTThread):
             "oldest": int(oldest) if has_oldest and oldest is not None else None,
             "has_oldest": has_oldest,
         }
+
+    def _apply_hooks(self, state):
+        """The 0.3.0 hooks of a /state body, all optional: absent or unreadable means 0.2.0
+        behaviour."""
+        self._state_at = self._mono()
+        self.post_interval = server_post_interval(state.get("min_post_interval_s"))
+        self.backfill_cap = server_backfill_cap(state.get("backfill_max_days"))
+        self._upgrade_notice(state.get("client"))
+
+    def _refresh_state(self):
+        """Once a day while live: read /state for the 0.3.0 hooks only. The thread stays live
+        whatever the answer; a failed read is tried again in an hour, quietly (the POSTs report
+        any real problem)."""
+        self._state_at = self._mono() - STATE_REFRESH_S + STATE_RETRY_S
+        try:
+            reply = self.client.get_state()
+        except TransportError as e:
+            log.debug("SmartMixin: daily state request failed (%s)", e)
+            return
+        if not 200 <= reply.status < 300 or not isinstance(reply.body, dict):
+            log.debug("SmartMixin: daily state request failed (HTTP %d)", reply.status)
+            return
+        self._apply_hooks(reply.body)
+
+    def _upgrade_notice(self, client):
+        """/state client: {"latest", "status", "message"}. Only status "outdated" is acted on:
+        one warning a day. Anything else, or anything unreadable, is ignored."""
+        if not isinstance(client, dict) or client.get("status") != "outdated":
+            return
+        now = self._mono()
+        if self._notice_at is not None and now - self._notice_at < NOTICE_EVERY_S:
+            return
+        self._notice_at = now
+        message = client.get("message")
+        text = _sanitize(message).rstrip(" .") if isinstance(message, str) else ""
+        if not text:
+            latest = client.get("latest")
+            latest = _sanitize(latest, 32) if isinstance(latest, str) else ""
+            text = "a newer version of the extension is available%s" % (
+                " (%s)" % latest if latest else ""
+            )
+        log.warning(
+            "SmartMixin: update available: %s. This is version %s; to update, install the "
+            "new zip with weectl extension install (your settings are kept).",
+            text,
+            VERSION,
+        )
 
     def _forward(self):
         """Posts every archive record after the cursor, oldest first, in batches. Returns False
@@ -959,7 +1120,7 @@ class SmartMixinThread(weewx.restx.RESTThread):
                 last = batch_last
             if n < self.limit:
                 break
-            if self._sleep(CATCHUP_PAUSE_S):
+            if self._sleep(self.post_interval):
                 return False
         if self._stats["records"] and self.log_success:
             log.info(
@@ -1034,7 +1195,7 @@ class SmartMixinThread(weewx.restx.RESTThread):
             if self._now() - last_topup >= TOPUP_EVERY_S:
                 self._forward_batch(live=True)
                 last_topup = self._now()
-            if self._sleep(CATCHUP_PAUSE_S):
+            if self._sleep(self.post_interval):
                 return False
         if self._hstats["records"] and self.log_success:
             log.info(
@@ -1049,7 +1210,8 @@ class SmartMixinThread(weewx.restx.RESTThread):
 
     # -- posting -----------------------------------------------------------------------------
 
-    def _post_chunk(self, body, chunk, live, history=False):
+    def _post_chunk(self, body, chunk, live, history=False, valve=False):
+        """Posts one request. valve: inside the unknown-400 bisection of stuck records."""
         first, last = chunk[0]["dateTime"], chunk[-1]["dateTime"]
         if _debug_level() >= 2:
             log.debug(
@@ -1071,7 +1233,7 @@ class SmartMixinThread(weewx.restx.RESTThread):
             )
             self._handled(chunk, history)
             return
-        self._pace()
+        self._pace(live)
         try:
             reply = self.client.post(body)
         except TransportError as e:
@@ -1080,6 +1242,10 @@ class SmartMixinThread(weewx.restx.RESTThread):
             self._last_post_at = self._now()
         action = classify(reply.status, reply.code, reply.retry_after, self._now())
         if action.kind == OK:
+            if valve:
+                self._valve_state["accepted"] = True
+            else:
+                self._stuck[history] = None
             self._on_success(reply, chunk, live, history)
             self._handled(chunk, history)
             return
@@ -1088,11 +1254,144 @@ class SmartMixinThread(weewx.restx.RESTThread):
             self._handled(chunk, history)
             return
         if action.kind == SPLIT:
-            self._split(reply, chunk, live, history)
+            self._split(reply, chunk, live, history, valve)
             return
+        if action.kind == BACKOFF and _is_unknown_400(reply):
+            if valve:
+                self._valve_refused(reply, chunk, live, history)
+                return
+            if self._proven_code(reply.code):
+                self._stuck[history] = (first, last, self._mono())
+                self._valve(reply, chunk, live, history, proven=True)
+                return
+            if self._stuck_for_long(chunk, history):
+                self._valve(reply, chunk, live, history)
+                return
         raise self._pause_for(action, reply)
 
-    def _split(self, reply, chunk, live, history=False):
+    def _proven_code(self, code):
+        seen = self._proven.get(code)
+        now = self._mono()
+        if seen is None or now - seen >= UNKNOWN_400_SKIP_AFTER_S:
+            self._proven.pop(code, None)
+            return False
+        self._proven[code] = now
+        return True
+
+    def _stuck_for_long(self, chunk, history):
+        """An unknown 400 for `chunk`: True when the records at its head (the oldest for the
+        forward catch-up, the newest for the history) have been refused this way for
+        UNKNOWN_400_SKIP_AFTER_S. Starts the clock otherwise."""
+        first, last = chunk[0]["dateTime"], chunk[-1]["dateTime"]
+        head = last if history else first
+        now = self._mono()
+        stuck = self._stuck[history]
+        if stuck is None or not stuck[0] <= head <= stuck[1]:
+            self._stuck[history] = (first, last, now)
+            return False
+        return now - stuck[2] >= UNKNOWN_400_SKIP_AFTER_S
+
+    def _valve(self, reply, chunk, live, history, proven=False):
+        """The server has refused the records at the head of `chunk` with an unknown 400 for a
+        day. Send the chunk in halves down to single records. A refused record is skipped only
+        if it is one of the records refused for a day (the stuck range) and the server accepted
+        at least one other record of this bisection: a server that refuses everything is a
+        server-side problem, and the records stay in the archive for when it is fixed."""
+        lo, hi, _since = self._stuck[history]
+        log.warning(
+            "SmartMixin: the server %s the records from %s to %s with an error this version "
+            "does not know (HTTP 400 %s%s); sending them in smaller requests to skip only the "
+            "refused ones. Updating the extension may help.",
+            "refuses again"
+            if proven
+            else "has refused for more than %s" % _plural(UNKNOWN_400_SKIP_AFTER_S // 3600, "hour"),
+            _ts(lo),
+            _ts(hi),
+            reply.code,
+            ": %s" % reply.message if reply.message else "",
+        )
+        self._valve_state = {
+            "lo": lo,
+            "hi": hi,
+            "pending": [],
+            "accepted": False,
+            "skipped": 0,
+        }
+        try:
+            try:
+                if len(chunk) == 1:
+                    self._valve_refused(reply, chunk, live, history)
+                else:
+                    self._post_halves(chunk, live, history, valve=True)
+                stopped = None
+            except _ValveStop as e:
+                stopped = e.reply
+            state = self._valve_state
+            if state["pending"] and state["accepted"]:
+                self._skip_pending(history)
+            if state["skipped"] and state["accepted"]:
+                self._proven[reply.code] = self._mono()
+            if stopped is None and not state["pending"]:
+                self._stuck[history] = None
+                return
+        finally:
+            self._valve_state = None
+        if stopped is None:
+            stopped = reply
+        if not state["accepted"] and len(chunk) == 1:
+            # One record, refused alone: nothing to compare with. Wait for the next record.
+            self._stuck[history] = (lo, hi, self._mono())
+            log.debug("SmartMixin: record %s is still refused (HTTP 400 %s)", _ts(lo), stopped.code)
+        elif not state["accepted"]:
+            # Nothing accepted: start the day again rather than bisecting every retry, and the
+            # code is no longer known to refuse single records only.
+            self._stuck[history] = (lo, hi, self._mono())
+            self._proven.pop(reply.code, None)
+            log.error(
+                "SmartMixin: the server accepted none of the records it was sent while "
+                "isolating the refused ones (HTTP 400 %s); the records still refused are not "
+                "skipped: they stay in your archive and are sent when SmartMixin accepts "
+                "them. Updating the extension may help.",
+                stopped.code,
+            )
+        else:
+            self._stuck[history] = None
+        raise self._pause_for(Action(BACKOFF, 0), stopped)
+
+    def _valve_refused(self, reply, chunk, live, history):
+        """Inside the bisection: an unknown 400 for `chunk`."""
+        if len(chunk) > 1:
+            self._post_halves(chunk, live, history, valve=True)
+            return
+        state = self._valve_state
+        ts = chunk[0]["dateTime"]
+        if not state["lo"] <= ts <= state["hi"]:
+            # Not refused for a day yet: it gets its own day, from its own first refusal.
+            raise _ValveStop(reply)
+        state["pending"].append((ts, reply))
+        if not state["accepted"] and len(state["pending"]) >= VALVE_MAX_UNPROVEN:
+            raise _ValveStop(reply)
+
+    def _skip_pending(self, history):
+        """The refused records of the stuck range, now known to be refused alone: skipped."""
+        state = self._valve_state
+        pending, state["pending"] = state["pending"], []
+        state["skipped"] += len(pending)
+        for ts, reply in pending:
+            log.error(
+                "SmartMixin: the server has refused record %s for more than %s (HTTP 400 "
+                "%s%s); skipped, it will not be sent again.",
+                _ts(ts),
+                _plural(UNKNOWN_400_SKIP_AFTER_S // 3600, "hour"),
+                reply.code,
+                ": %s" % reply.message if reply.message else "",
+            )
+            if history:
+                self._history_done(ts)
+            else:
+                self._advance(ts)
+
+    def _split(self, reply, chunk, live, history=False, valve=False):
         if len(chunk) == 1:
             log.error(
                 "SmartMixin: record %s is too large for the server (HTTP 413); skipped",
@@ -1107,6 +1406,9 @@ class SmartMixinThread(weewx.restx.RESTThread):
                 " " + reply.code if reply.code else "",
             )
             self._split_warned = True
+        self._post_halves(chunk, live, history, valve)
+
+    def _post_halves(self, chunk, live, history, valve):
         middle = len(chunk) // 2
         halves = (chunk[:middle], chunk[middle:])
         if history:  # newer half first, so the server's oldest never skips a hole
@@ -1114,19 +1416,28 @@ class SmartMixinThread(weewx.restx.RESTThread):
         for half in halves:
             subs = list(encode_chunks(half, self.limit, MAX_BODY_BYTES))
             for body, sub in reversed(subs) if history else subs:
-                self._post_chunk(body, sub, live, history)
+                self._post_chunk(body, sub, live, history, valve)
 
-    def _pace(self):
+    def _pace(self, live=False):
         """At least CATCHUP_PAUSE_S between two POSTs, whatever posts them (batches, the chunks
-        of one batch, 413 halves, top-ups): at most 30 a minute against the server's 60."""
+        of one batch, 413 halves, top-ups): at most 30 a minute against the server's 60. Before
+        a catch-up or history request, the server's min_post_interval_s when it asks for more;
+        live records are not held back by it."""
+        if self.stop_event.is_set():
+            raise Pause(0)  # a slow server never lets the wait below run
         if self._last_post_at is None:
             return
-        wait = self._last_post_at + CATCHUP_PAUSE_S - self._now()
+        gap = CATCHUP_PAUSE_S if live else self.post_interval
+        # Bounded by the gap itself: the wall clock may have been set back since.
+        wait = min(gap, self._last_post_at + gap - self._now())
         if wait > 0 and self._sleep(wait):
             raise Pause(0)  # stopping: run_loop exits before any other request
 
     def _handled(self, chunk, history):
         """The chunk is done with (accepted, or refused for good)."""
+        if self._valve_state is not None and self._valve_state["pending"]:
+            # The cursor moves past refused records of the bisection: they are skipped.
+            self._skip_pending(history)
         if history:
             self._history_done(chunk[0]["dateTime"])
         else:
@@ -1159,10 +1470,13 @@ class SmartMixinThread(weewx.restx.RESTThread):
         self._on_reply_ok()
         counts = reply.body
         if counts is None:
-            log.warning(
-                "SmartMixin: the server accepted %s but its reply was not JSON",
-                _plural(len(chunk), "record"),
-            )
+            now = self._mono()
+            if self._non_json_at is None or now - self._non_json_at >= ISSUES_LOG_EVERY_S:
+                log.warning(
+                    "SmartMixin: the server accepted %s but its reply was not JSON",
+                    _plural(len(chunk), "record"),
+                )
+                self._non_json_at = now
             counts = {}
         stored, duplicates = _count(counts, "stored"), _count(counts, "duplicates")
         stats = self._hstats if history else self._stats
@@ -1251,6 +1565,13 @@ class SmartMixinThread(weewx.restx.RESTThread):
     def _block_message(self, reply):
         status, code = reply.status, reply.code
         detail = (": %s" % reply.message) if reply.message else ""
+        if code == "client_unsupported":
+            return (
+                "SmartMixin: SmartMixin no longer accepts version %s of this extension "
+                "(client_unsupported)%s. Update the extension: install the latest "
+                "weewx-smartmixin zip with weectl extension install, then restart WeeWX."
+                % (VERSION, detail)
+            )
         if status == 401:
             return (
                 "SmartMixin: SmartMixin rejected the key (prefix %s): copy it again from the "

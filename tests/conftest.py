@@ -182,6 +182,7 @@ def thread_factory(fake_server, fake_clock, make_client):
             reader=reader,
             now=fake_clock.now,
             sleep=fake_clock.sleep,
+            monotonic=fake_clock.now,
             **extra,
         )
         if startup:

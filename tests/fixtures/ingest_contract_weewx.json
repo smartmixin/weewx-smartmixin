@@ -3,11 +3,26 @@
     "header": "Authorization",
     "value": "Bearer {key}"
   },
+  "content_length_required": true,
   "extension": null,
   "insecure_http": false,
+  "max_body_bytes": 2097152,
   "max_records_per_request": 500,
   "method": "POST",
   "path": "/api/push/v1/weewx",
+  "response_codes": {
+    "future_timestamp": 400,
+    "insecure_transport": 403,
+    "invalid_payload": 400,
+    "method_not_allowed": 405,
+    "protocol_mismatch": 403,
+    "push_stations_disabled": 503,
+    "throttled": 429,
+    "too_many_failures": 429,
+    "too_many_records": 413,
+    "unknown_key": 401
+  },
+  "state_method": "GET",
   "state_url": "https://ingest.smartmixin.io/api/push/v1/weewx/state",
   "transports": [
     {
@@ -15,5 +30,10 @@
       "scheme": "https"
     }
   ],
-  "url": "https://ingest.smartmixin.io/api/push/v1/weewx"
+  "url": "https://ingest.smartmixin.io/api/push/v1/weewx",
+  "us_units": [
+    1,
+    16,
+    17
+  ]
 }

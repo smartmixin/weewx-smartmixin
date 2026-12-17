@@ -173,7 +173,8 @@ def _encode_body(body):
     return json.dumps(body).encode("utf-8")
 
 
-Request = collections.namedtuple("Request", "method url headers unredirected data timeout")
+# `at`: the fake clock's time when the request was made.
+Request = collections.namedtuple("Request", "method url headers unredirected data timeout at")
 
 NGINX_413 = (
     b"<html>\r\n<head><title>413 Request Entity Too Large</title></head>\r\n<body>\r\n"
@@ -185,15 +186,20 @@ NGINX_413 = (
 class FakeServer:
     """Stands in for `opener.open`. Simulates the SmartMixin WeeWX endpoint:
 
-    - GET  .../state  -> {"newest", "protocol", "server_time", "max_records_per_request"}
+    - GET  .../state  -> {"newest", "oldest", "protocol", "server_time",
+                          "max_records_per_request"}; `oldest` is the smallest stored dateTime
+                          (or the `oldest` attribute when nothing is stored), and is left out
+                          with omit_oldest=True, as an older backend would
     - POST ...        -> stores records by dateTime, counts duplicates, moves `newest` forward
 
     Scripted replies (status, body, headers) or exceptions are consumed first, per method.
     """
 
-    def __init__(self, clock=None, newest=None, max_records=500):
+    def __init__(self, clock=None, newest=None, max_records=500, omit_oldest=False):
         self.clock = clock or FakeClock()
         self.newest = newest
+        self.oldest = None
+        self.omit_oldest = omit_oldest
         self.max_records = max_records
         self.server_time_offset = 0
         self.requests = []
@@ -210,6 +216,21 @@ class FakeServer:
     def fail(self, method, exc, times=1):
         for _ in range(times):
             self.script[method].append(("raise", exc, None, None))
+
+    def seed(self, records):
+        """The server already holds these records (from an earlier run)."""
+        for rec in records:
+            self.stored[rec["dateTime"]] = dict(rec)
+        if self.stored:
+            top = max(self.stored)
+            if self.newest is None or top > self.newest:
+                self.newest = top
+
+    def current_oldest(self):
+        known = [
+            t for t in (min(self.stored) if self.stored else None, self.oldest) if t is not None
+        ]
+        return min(known) if known else None
 
     # -- inspection ------------------------------------------------------------------------
     @property
@@ -239,6 +260,7 @@ class FakeServer:
                 dict(req.unredirected_hdrs),
                 req.data,
                 timeout,
+                self.clock.now(),
             )
         )
         if self.before_reply is not None:
@@ -249,16 +271,16 @@ class FakeServer:
                 raise a
             return self._respond(req, a, body, headers)
         if method == "GET":
-            return self._respond(
-                req,
-                200,
-                {
-                    "newest": self.newest,
-                    "protocol": "weewx",
-                    "server_time": int(self.clock.now()) + self.server_time_offset,
-                    "max_records_per_request": self.max_records,
-                },
-            )
+            state = {
+                "newest": self.newest,
+                "oldest": self.current_oldest(),
+                "protocol": "weewx",
+                "server_time": int(self.clock.now()) + self.server_time_offset,
+                "max_records_per_request": self.max_records,
+            }
+            if self.omit_oldest:
+                del state["oldest"]
+            return self._respond(req, 200, state)
         records = json.loads(req.data.decode("utf-8"))["records"]
         if not records:
             return self._respond(req, 400, error_body("invalid_payload", "no records"))

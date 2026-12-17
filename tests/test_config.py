@@ -29,6 +29,8 @@ def test_defaults_applied():
     assert s.exclude == frozenset()
     assert s.data_binding == "wx_binding"
     assert s.skip_upload is False
+    assert s.backfill is True
+    assert s.backfill_days == 365
 
 
 def test_settings_repr_and_str_hide_the_key():
@@ -36,6 +38,7 @@ def test_settings_repr_and_str_hide_the_key():
     for text in (repr(s), str(s)):
         assert KEY not in text
         assert KEY_PREFIX in text
+        assert "backfill=True" in text and "backfill_days=365" in text
 
 
 # -- service not started -------------------------------------------------------------------
@@ -288,3 +291,39 @@ def test_exclude_fields_none_and_empty():
     assert sm.parse_exclude_fields(None) == frozenset()
     assert sm.parse_exclude_fields("") == frozenset()
     assert sm.parse_exclude_fields([]) == frozenset()
+
+
+# -- backfill, backfill_days ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value, expected", [("true", True), ("false", False), ("yes", True), ("no", False)]
+)
+def test_backfill_parsed(value, expected):
+    assert settings_for({"key": KEY, "backfill": value}).backfill is expected
+
+
+def test_backfill_garbage_refused():
+    with pytest.raises(sm.ConfigError) as exc:
+        settings_for({"key": KEY, "backfill": "maybe"})
+    assert "backfill" in str(exc.value)
+
+
+@pytest.mark.parametrize("value, expected", [("1", 1), ("365", 365), ("3650", 3650), (" 30 ", 30)])
+def test_backfill_days_accepted(value, expected):
+    assert settings_for({"key": KEY, "backfill_days": '"%s"' % value}).backfill_days == expected
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "3651", "abc", "1.5", "30, 60", ""])
+def test_backfill_days_refused(value):
+    with pytest.raises(sm.ConfigError) as exc:
+        settings_for({"key": KEY, "backfill_days": value if "," in value else '"%s"' % value})
+    assert "backfill_days" in str(exc.value) and "3650" in str(exc.value)
+
+
+def test_backfill_days_refused_starts_nothing(caplog):
+    engine, svc = _service(make_config({"key": KEY, "backfill_days": "0"}))
+    assert engine.bindings == []
+    assert any(
+        r.levelno == logging.ERROR and "backfill_days" in r.getMessage() for r in caplog.records
+    )

@@ -4,6 +4,29 @@ All notable changes to this extension are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/). Versions before 1.0.0 are betas.
 
+## [0.2.0] - Unreleased
+
+Second beta: history.
+
+### Added
+
+- History backfill. At first start, when SmartMixin has nothing from the station yet, the
+  archive of the last `backfill_days` (default 365) is sent oldest first, then live posting
+  starts. Archive records older than what SmartMixin already has (an upgrade from 0.1.0, a
+  larger `backfill_days`, a restored archive) are sent once, newest first, while new records
+  keep going out at least every 5 minutes. Restarts continue where the last run stopped.
+- `backfill` (default `true`) and `backfill_days` (1 to 3650, default 365) options.
+  `backfill = false` keeps the 0.1.0 behaviour.
+- The startup log line says how far back history goes.
+- Requests are at least 2 seconds apart (at most 30 a minute), including the chunks of one
+  batch and the halves of a split request.
+- `method_not_allowed` (HTTP 405) is a known server code: the log asks to check `server_url`.
+
+### Changed
+
+- With `backfill` on, the catch-up after an outage covers up to `backfill_days` instead of 7
+  days.
+
 ## [0.1.0] - Unreleased
 
 First beta.

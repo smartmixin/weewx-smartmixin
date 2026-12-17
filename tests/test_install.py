@@ -48,7 +48,8 @@ def test_loader(installer):
 
     assert isinstance(installer, ExtensionInstaller)
     assert installer["name"] == "smartmixin"
-    assert installer["version"] == sm.VERSION == changelog_top_version() == "0.1.0"
+    assert installer["version"] == sm.VERSION == changelog_top_version()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", sm.VERSION)
     assert installer["restful_services"] == "user.smartmixin.SmartMixin"
     assert installer["files"] == [("bin/user", ["bin/user/smartmixin.py"])]
     for _dest, files in installer["files"]:
@@ -64,6 +65,15 @@ def test_installer_config_keeps_comments(installer):
     assert isinstance(config, configobj.ConfigObj)
     comments = " ".join(config["StdRESTful"]["SmartMixin"].comments["key"])
     assert "upload key" in comments
+
+
+def test_installer_config_hints_backfill(installer):
+    """backfill and backfill_days are commented hints, not set: the defaults apply."""
+    section = installer["config"]["StdRESTful"]["SmartMixin"]
+    assert "backfill" not in section and "backfill_days" not in section
+    comments = "\n".join(section.comments["key"])
+    assert "# backfill_days = 365" in comments
+    assert "# backfill = false" in comments
 
 
 def test_no_user_package_init_shipped():

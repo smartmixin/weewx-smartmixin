@@ -90,3 +90,46 @@ def test_known_codes_cover_be4():
         "protocol_mismatch",
         "method_not_allowed",
     } <= set(sm.KNOWN_CODES)
+
+
+class _ReadSpy(dict):
+    """A /state body that records every key the extension reads."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.read = set()
+
+    def __getitem__(self, key):
+        self.read.add(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        self.read.add(key)
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        self.read.add(key)
+        return super().__contains__(key)
+
+
+def test_state_fields(contract, thread_factory, fake_server, fake_clock, monkeypatch):
+    """The extension reads only the /state fields the server publishes, and the fake server
+    answers with exactly those."""
+    published = set(contract["state_fields"])
+    assert {"newest", "oldest"} <= published
+    body = _ReadSpy(
+        newest=None,
+        oldest=None,
+        protocol="weewx",
+        server_time=fake_clock.t,
+        max_records_per_request=contract["max_records_per_request"],
+    )
+    assert set(body) == published
+    thread = thread_factory()
+    monkeypatch.setattr(
+        thread.client, "get_state", lambda: sm.ServerReply(200, None, None, body, None)
+    )
+    thread._read_state()
+    assert body.read, "the spy saw no read: the test would pass vacuously"
+    assert body.read <= published
+    assert set(fake_server.state_body()) == published

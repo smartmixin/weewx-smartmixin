@@ -232,6 +232,19 @@ class FakeServer:
         ]
         return min(known) if known else None
 
+    def state_body(self):
+        """The body of a GET /state reply."""
+        state = {
+            "newest": self.newest,
+            "oldest": self.current_oldest(),
+            "protocol": "weewx",
+            "server_time": int(self.clock.now()) + self.server_time_offset,
+            "max_records_per_request": self.max_records,
+        }
+        if self.omit_oldest:
+            del state["oldest"]
+        return state
+
     # -- inspection ------------------------------------------------------------------------
     @property
     def posts(self):
@@ -271,16 +284,7 @@ class FakeServer:
                 raise a
             return self._respond(req, a, body, headers)
         if method == "GET":
-            state = {
-                "newest": self.newest,
-                "oldest": self.current_oldest(),
-                "protocol": "weewx",
-                "server_time": int(self.clock.now()) + self.server_time_offset,
-                "max_records_per_request": self.max_records,
-            }
-            if self.omit_oldest:
-                del state["oldest"]
-            return self._respond(req, 200, state)
+            return self._respond(req, 200, self.state_body())
         records = json.loads(req.data.decode("utf-8"))["records"]
         if not records:
             return self._respond(req, 400, error_body("invalid_payload", "no records"))

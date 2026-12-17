@@ -103,6 +103,9 @@ package:
     # A full WeeWX install, as a user would have it.
     - pip install "weewx==5.4.0"
     - weectl station create /tmp/wx --no-prompt
+    # WeeWX logs to syslog (/dev/log), which this container has no daemon for: every log line
+    # would print a "--- Logging error ---" traceback. Log to the console instead.
+    - printf '\n[Logging]\n    [[root]]\n        handlers = console,\n' >> /tmp/wx/weewx.conf
     - weectl extension install dist/weewx-smartmixin-*.zip --yes --config /tmp/wx/weewx.conf
     - weectl extension list --config /tmp/wx/weewx.conf | grep -q "^smartmixin"
     - grep -q "user.smartmixin.SmartMixin" /tmp/wx/weewx.conf

@@ -1,0 +1,107 @@
+# Release on a vX.Y.Z tag of a master commit: run the whole CI on it, check the tag against the
+# code and the CHANGELOG, build the zip, publish a GitHub Release with it, then install it from
+# its public download URLs with weectl.
+#
+# Each release carries the zip twice: weewx-smartmixin-X.Y.Z.zip, and weewx-smartmixin.zip so
+# that .../releases/latest/download/weewx-smartmixin.zip always points at the newest release.
+# Releases are never marked "pre-release", even for the 0.x betas: GitHub leaves pre-releases
+# out of "latest", which would break that URL.
+
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_NO_INPUT: "1"
+  PIP_ROOT_USER_ACTION: ignore
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: python:3.12-slim
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag, the code version and the CHANGELOG agree
+        id: check
+        run: |
+          version=$(python tools/release_notes.py --version)
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match the code version ${version}"; exit 1
+          fi
+          python tools/release_notes.py "${version}" > release-notes.md
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - run: python tools/build_zip.py
+      - run: sh tools/check_install.sh "dist/weewx-smartmixin-${{ steps.check.outputs.version }}.zip" "${{ steps.check.outputs.version }}"
+      - name: Add the unversioned copy and the checksums
+        run: |
+          cd dist
+          cp "weewx-smartmixin-${{ steps.check.outputs.version }}.zip" weewx-smartmixin.zip
+          python -c "import hashlib, sys; [print(hashlib.sha256(open(p, 'rb').read()).hexdigest() + '  ' + p) for p in sys.argv[1:]]" *.zip > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            dist/
+            release-notes.md
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - name: Refuse a tag that is not on master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=$(gh api "repos/${GITHUB_REPOSITORY}/compare/master...${GITHUB_SHA}" --jq .status)
+          case "$status" in
+            behind|identical) ;;
+            *) echo "${GITHUB_REF_NAME} (${GITHUB_SHA}) is not on master: ${status}"; exit 1;;
+          esac
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "${GITHUB_REF_NAME}" dist/*.zip dist/SHA256SUMS
+          --repo "${GITHUB_REPOSITORY}"
+          --title "weewx-smartmixin ${{ needs.build.outputs.version }}"
+          --notes-file release-notes.md
+          --latest
+
+  verify-url:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: python:3.12-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        url:
+          - "releases/download/${{ github.ref_name }}/weewx-smartmixin-${{ needs.build.outputs.version }}.zip"
+          - "releases/latest/download/weewx-smartmixin.zip"
+    steps:
+      - uses: actions/checkout@v4
+      # The version check matters for the "latest" URL: without it, a "latest" still pointing at
+      # the previous release would pass.
+      - run: >-
+          sh tools/check_install.sh "https://github.com/${{ github.repository }}/${{ matrix.url }}"
+          "${{ needs.build.outputs.version }}"

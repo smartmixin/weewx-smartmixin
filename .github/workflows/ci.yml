@@ -1,0 +1,95 @@
+# CI for weewx-smartmixin: lint, the tests on every supported Python/WeeWX pair, a best-effort
+# WeeWX 4.10 job, and the package job (zip + weectl install/uninstall in a fresh station).
+#
+# The tests run in the official python:X.Y-slim images rather than setup-python, so Python 3.7
+# stays testable whatever the runner image ships.
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  # The release workflow runs the whole CI on the tagged commit before publishing.
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a PR cancels its older run; master and tag runs always finish.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_NO_INPUT: "1"
+  PIP_ROOT_USER_ACTION: ignore
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: python:3.13-slim
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install "ruff==0.16.10"
+      - run: ruff check .
+      - run: ruff format --check .
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: python:${{ matrix.python }}-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.7", "3.8", "3.9", "3.10", "3.11", "3.12", "3.13"]
+        weewx: ["5.4.0"]
+        include:
+          - python: "3.13"
+            weewx: "5.6.0"
+          - python: "3.7"
+            weewx: "5.0.2"
+    name: test (python ${{ matrix.python }}, weewx ${{ matrix.weewx }})
+    steps:
+      - uses: actions/checkout@v4
+      # WeeWX without its dependencies (Pillow, ephem, CT3...): the modules the extension and
+      # the tests import need only configobj.
+      - run: pip install "weewx==${{ matrix.weewx }}" --no-deps
+      - run: pip install -r requirements-test.txt
+      - run: python -c "import sys, weewx; print('python', sys.version.split()[0], 'weewx', weewx.__version__)"
+      - run: pytest -q
+
+  # Best effort: WeeWX 4.10 is not on PyPI, so test it from the release tarball.
+  test-weewx4:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: python:3.9-slim
+    continue-on-error: true
+    env:
+      WEEWX4: "4.10.2"
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install six configobj pytest
+      - run: >-
+          python -c "import urllib.request; urllib.request.urlretrieve(
+          'https://github.com/weewx/weewx/archive/refs/tags/v${WEEWX4}.tar.gz', 'weewx4.tar.gz')"
+      - run: mkdir -p .weewx4 && tar -xzf weewx4.tar.gz -C .weewx4
+      - run: PYTHONPATH="$PWD/.weewx4/weewx-${WEEWX4}/bin" pytest -q
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: python:3.12-slim
+    steps:
+      - uses: actions/checkout@v4
+      - run: python tools/build_zip.py && ls -l dist/
+      - name: Install and uninstall the zip in a fresh station
+        run: sh tools/check_install.sh dist/weewx-smartmixin-*.zip "$(python tools/release_notes.py --version)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          retention-days: 30

@@ -4,7 +4,7 @@ All notable changes to this extension are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/). Versions before 1.0.0 are betas.
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-17
 
 Third beta: forward compatibility. Extensions are often never updated, so this version
 understands a few things the SmartMixin server may say later. A server that says none of them
